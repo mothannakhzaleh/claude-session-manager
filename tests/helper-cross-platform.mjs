@@ -26,6 +26,7 @@ const S_GONE = 'aaaaaaaa-0000-4000-8000-000000000005' // will be deleted
 const S_NEWFMT = 'aaaaaaaa-0000-4000-8000-000000000006' // listed by a newer entry with no cliSessionId
 const S_RESUMED = 'aaaaaaaa-0000-4000-8000-000000000007' // a resumed chat's current transcript
 const S_EARLIER = 'aaaaaaaa-0000-4000-8000-000000000008' // the same chat's transcript from before it was resumed
+const S_JOB = 'aaaaaaaa-0000-4000-8000-000000000009' // an app background run that just ended
 
 let tmp, usersRoot, home, claude, project, xdg
 
@@ -91,6 +92,10 @@ before(() => {
   writeSession(S_NEWFMT)
   writeSession(S_RESUMED)
   writeSession(S_EARLIER, {}, 4 * DAY)
+  writeSession(S_JOB, {}, 0)
+  // S_LIVE is held by a running Claude process (this test run stands in for it).
+  fs.mkdirSync(path.join(claude, 'sessions'), { recursive: true })
+  fs.writeFileSync(path.join(claude, 'sessions', `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: S_LIVE }))
 
   // The app index: the old account lists S_APP and marks S_DELETED deleted; the new account
   // was written last, so it is the one the app uses now.
@@ -119,7 +124,7 @@ test('scan lists every session with its state, tokens and uploads', () => {
   assert.equal(r.platform, process.platform)
   assert.equal(r.trash, process.platform === 'win32' ? 'Recycle Bin' : 'Trash')
   const by = Object.fromEntries(r.sessions.map(s => [s.id, s]))
-  assert.equal(r.sessions.length, 8)
+  assert.equal(r.sessions.length, 9)
   // A resumed chat is one conversation: its earlier transcript points at the current one.
   assert.equal(by[S_EARLIER].partOf, S_RESUMED)
   assert.equal(by[S_RESUMED].partOf, undefined)
@@ -133,11 +138,16 @@ test('scan lists every session with its state, tokens and uploads', () => {
   assert.equal(by[S_NEWFMT].account, ACCOUNT_NEW)
   assert.equal(by[S_NEWFMT].canDelete, false)
   // A transcript written in the last 15 minutes is never opened (a read of a file Claude is
-  // still writing can block): listed as a chat, its numbers left for a later scan.
+  // still writing can block): its numbers are left for a later scan. A running Claude process
+  // has it, so it is a chat.
   assert.equal(by[S_LIVE].isLive, true)
   assert.equal(by[S_LIVE].isStale, true)
   assert.equal(by[S_LIVE].kind, 'chat')
   assert.equal(by[S_LIVE].tokens.input, 0)
+  // Just as new, but no process has it and the app lists it nowhere: a finished background run.
+  assert.equal(by[S_JOB].isLive, true)
+  assert.equal(by[S_JOB].kind, 'log')
+  assert.equal(by[S_JOB].canDelete, false)
   assert.equal(r.total.input, 700)
   assert.equal(r.total.output, 140)
   const active = r.accounts.find(a => a.isAppActive)
@@ -175,7 +185,7 @@ test('delete sends a session to the bin and refuses a live one', () => {
   const res = Object.fromEntries(r.results.map(x => [x.id, x]))
   assert.equal(res[S_GONE].ok, true, res[S_GONE].reason)
   assert.equal(res[S_LIVE].ok, false)
-  assert.match(res[S_LIVE].reason, /15 minutes/)
+  assert.match(res[S_LIVE].reason, /running Claude process|15 minutes/)
   assert.ok(!fs.existsSync(path.join(project, `${S_GONE}.jsonl`)))
   assert.ok(!fs.existsSync(path.join(claude, 'file-history', S_GONE)))
   assert.ok(fs.existsSync(path.join(project, `${S_LIVE}.jsonl`)))

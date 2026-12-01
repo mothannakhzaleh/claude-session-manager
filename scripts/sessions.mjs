@@ -391,8 +391,12 @@ async function scan() {
         const state = linked?.state ?? 'cli-only'
         // A transcript with no real model reply is a leftover log (a summary or side run), not a conversation.
         const replies = info.msgs.reduce((n, m) => n + (m[6] === '<synthetic>' ? 0 : 1), 0)
+        // A transcript too new to read counts as a chat only while a Claude process still has it
+        // open. The app's short background runs (summaries for a next session) are in no app list
+        // and end at once; without this they showed as "(untitled)" chats for 15 minutes.
+        const isLog = !linked && (isUnread ? !running.has(id) && !exclude.has(id) : replies === 0)
         sessions.push({
-          kind: replies === 0 && !linked && !isUnread ? 'log' : 'chat',
+          kind: isLog ? 'log' : 'chat',
           replies,
           id,
           user: prof.user,

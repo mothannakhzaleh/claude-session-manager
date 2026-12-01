@@ -17,6 +17,7 @@ export type SessionRow = {
   canStrip: boolean
   canMove?: boolean // has an app sidebar entry that can move to another account
   canRestore?: boolean // deleted in the app, conversation kept: the sidebar entry can be rebuilt
+  partOf?: string // an earlier transcript of a resumed chat: the id of the transcript that leads it
   first?: string
   last: string
   mtimeMs: number

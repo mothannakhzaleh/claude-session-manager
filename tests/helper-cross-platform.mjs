@@ -24,6 +24,8 @@ const S_DELETED = 'aaaaaaaa-0000-4000-8000-000000000003' // deleted in the app, 
 const S_LIVE = 'aaaaaaaa-0000-4000-8000-000000000004' // written just now
 const S_GONE = 'aaaaaaaa-0000-4000-8000-000000000005' // will be deleted
 const S_NEWFMT = 'aaaaaaaa-0000-4000-8000-000000000006' // listed by a newer entry with no cliSessionId
+const S_RESUMED = 'aaaaaaaa-0000-4000-8000-000000000007' // a resumed chat's current transcript
+const S_EARLIER = 'aaaaaaaa-0000-4000-8000-000000000008' // the same chat's transcript from before it was resumed
 
 let tmp, usersRoot, home, claude, project, xdg
 
@@ -87,6 +89,8 @@ before(() => {
   writeSession(S_LIVE, {}, 0)
   writeSession(S_GONE)
   writeSession(S_NEWFMT)
+  writeSession(S_RESUMED)
+  writeSession(S_EARLIER, {}, 4 * DAY)
 
   // The app index: the old account lists S_APP and marks S_DELETED deleted; the new account
   // was written last, so it is the one the app uses now.
@@ -101,6 +105,7 @@ before(() => {
   for (const f of fs.readdirSync(oldFolder)) fs.utimesSync(path.join(oldFolder, f), old, old)
   // Newer app versions drop cliSessionId once the chat's process ends and keep the transcript here.
   fs.writeFileSync(path.join(newFolder, 'local_bbbbbbbb-0000-4000-8000-000000000008.json'), JSON.stringify({ sessionId: 'local_bbbbbbbb-0000-4000-8000-000000000008', title: 'Newer entry', isArchived: false, lastAssistantCliSessionId: S_NEWFMT, priorCliSessionIds: [S_NEWFMT] }))
+  fs.writeFileSync(path.join(newFolder, 'local_bbbbbbbb-0000-4000-8000-00000000000a.json'), JSON.stringify({ sessionId: 'local_bbbbbbbb-0000-4000-8000-00000000000a', cliSessionId: S_RESUMED, title: 'Resumed chat', priorCliSessionIds: [S_EARLIER] }))
   fs.writeFileSync(path.join(newFolder, 'local_bbbbbbbb-0000-4000-8000-000000000009.json'), JSON.stringify({ cliSessionId: 'bbbbbbbb-0000-4000-8000-000000000009', model: 'claude-test-1', title: 'Newest' }))
 })
 
@@ -114,7 +119,11 @@ test('scan lists every session with its state, tokens and uploads', () => {
   assert.equal(r.platform, process.platform)
   assert.equal(r.trash, process.platform === 'win32' ? 'Recycle Bin' : 'Trash')
   const by = Object.fromEntries(r.sessions.map(s => [s.id, s]))
-  assert.equal(r.sessions.length, 6)
+  assert.equal(r.sessions.length, 8)
+  // A resumed chat is one conversation: its earlier transcript points at the current one.
+  assert.equal(by[S_EARLIER].partOf, S_RESUMED)
+  assert.equal(by[S_RESUMED].partOf, undefined)
+  assert.equal(by[S_NEWFMT].partOf, undefined)
   assert.equal(by[S_CLI].state, 'cli-only')
   assert.equal(by[S_CLI].uploads.count, 1)
   assert.equal(by[S_APP].state, 'archived')
@@ -129,8 +138,8 @@ test('scan lists every session with its state, tokens and uploads', () => {
   assert.equal(by[S_LIVE].isStale, true)
   assert.equal(by[S_LIVE].kind, 'chat')
   assert.equal(by[S_LIVE].tokens.input, 0)
-  assert.equal(r.total.input, 500)
-  assert.equal(r.total.output, 100)
+  assert.equal(r.total.input, 700)
+  assert.equal(r.total.output, 140)
   const active = r.accounts.find(a => a.isAppActive)
   assert.equal(active?.accountUuid, ACCOUNT_NEW)
 })

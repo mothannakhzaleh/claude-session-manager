@@ -58,6 +58,8 @@ const age = (ms: number) => {
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
 const errText = (err: unknown) => String((err as Error)?.message ?? err)
 const bytesOf = (rows: SessionRow[], pick: (s: SessionRow) => number) => rows.reduce((a, s) => a + pick(s), 0)
+// One conversation per chat: the earlier transcripts of a resumed chat are counted with it.
+const isChat = (s: SessionRow) => s.kind === 'chat' && !s.partOf
 
 const STATE: Record<SessionRow['state'], { label: string; color: string }> = {
   'in-app': { label: 'In app list', color: 'success' },
@@ -327,7 +329,7 @@ const inAccount = (scan: ScanResult, view: View) =>
 function visible(scan: ScanResult, view: View): SessionRow[] {
   const cutoff = Date.now() - view.olderDays * DAY
   let list = inAccount(scan, view)
-  if (view.filter === 'chats') list = list.filter(s => s.kind === 'chat')
+  if (view.filter === 'chats') list = list.filter(isChat)
   if (view.filter === 'logs') list = list.filter(s => s.kind === 'log')
   if (view.filter === 'deletable') list = list.filter(s => s.canDelete)
   if (view.filter === 'uploads') list = list.filter(s => s.uploads.count > 0)
@@ -355,7 +357,7 @@ const sum = (rows: SessionRow[]): Tokens =>
 
 function summaryText(scan: ScanResult | null): string {
   if (!scan) return 'No scan result yet (the scan failed or is still running); see the Sessions pane.'
-  const chats = scan.sessions.filter(s => s.kind === 'chat')
+  const chats = scan.sessions.filter(isChat)
   const logs = scan.sessions.filter(s => s.kind === 'log')
   const lines = [
     `${chats.length} conversations and ${logs.length} leftover logs (${mb(bytesOf(logs, s => s.bytes.total))}); ${mb(bytesOf(scan.sessions, s => s.bytes.total))} on disk, ${mb(bytesOf(scan.sessions, s => s.uploads.bytes))} of it uploads.`,
@@ -367,7 +369,7 @@ function summaryText(scan: ScanResult | null): string {
   for (const a of scan.accounts) {
     const rows = scan.sessions.filter(s => s.account === a.accountUuid)
     if (!rows.length) continue // an account with no sessions left adds nothing
-    lines.push(`- account ${++n}${a.isAppActive ? ' · this app' : ''}: ${rows.length} session(s), out ${num(sum(rows).output)} tokens`)
+    lines.push(`- account ${++n}${a.isAppActive ? ' · this app' : ''}: ${rows.filter(s => !s.partOf).length} session(s), out ${num(sum(rows).output)} tokens`)
   }
   const none = chats.filter(s => !s.account)
   lines.push(`- conversations in no app list: ${none.length}, out ${num(sum(none).output)} tokens`)
@@ -565,7 +567,7 @@ export const register: Register = on => {
 
     // The widget: a glance at the numbers; the person expands it for the full pane.
     if (e.props.placement === 'widget') {
-      const chatsAll = scan?.sessions.filter(x => x.kind === 'chat') ?? []
+      const chatsAll = scan?.sessions.filter(isChat) ?? []
       const logsAll = scan?.sessions.filter(x => x.kind === 'log' && x.canDelete) ?? []
       const app = scan?.accounts.find(a => a.isAppActive)
       const others = scan?.sessions.filter(x => x.canMove && x.account && app && x.account !== app.accountUuid).length ?? 0
@@ -616,7 +618,7 @@ export const register: Register = on => {
       (a, i, all) =>
         !a.isAppActive && a.indexed === 0 && all.findIndex(b => b.accountUuid === a.accountUuid) === i && !scan.sessions.some(s => s.account === a.accountUuid),
     )
-    const chats = scope.filter(s => s.kind === 'chat')
+    const chats = scope.filter(isChat)
     const logs = scope.filter(s => s.kind === 'log')
     const cutoff = Date.now() - view.olderDays * DAY
     const deletableLogs = logs.filter(s => s.canDelete)
@@ -631,9 +633,9 @@ export const register: Register = on => {
     const page = Math.min(view.page, pages - 1)
     const shown = rows.slice(page * pageSize, (page + 1) * pageSize)
 
-    const countFor = (account?: string) => scan.sessions.filter(s => s.account === account).length
+    const countFor = (account?: string) => scan.sessions.filter(s => s.account === account && !s.partOf).length
     const accountOptions = [
-      { value: 'all', label: `All accounts (${scan.sessions.length})` },
+      { value: 'all', label: `All accounts (${scan.sessions.filter(s => !s.partOf).length})` },
       ...scan.accounts.map(a => ({
         value: a.accountUuid,
         label: `${a.label}${a.isAppActive ? ' · this app' : ''}${scan.users.length > 1 ? ` · ${a.user}` : ''} (${countFor(a.accountUuid)})`,
@@ -1037,6 +1039,7 @@ export const register: Register = on => {
                 </Box>
                 <Text wrap="truncate-end">
                   <Text color={st.color}>{`● ${st.label}`}</Text>
+                  {s.partOf ? <Text dimColor> · earlier part of a resumed chat</Text> : null}
                   {s.isCurrent ? <Text color="suggestion"> · this session</Text> : s.isLive ? <Text color="warning"> · in use</Text> : null}
                   {s.isStale ? <Text dimColor> · numbers update after it closes</Text> : null}
                   <Text dimColor>

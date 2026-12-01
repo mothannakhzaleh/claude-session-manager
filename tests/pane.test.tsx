@@ -48,6 +48,8 @@ const SCAN: ScanResult = {
     row('22222222-2222-4222-8222-222222222222', { state: 'in-app', account: ACC, canDelete: false, canMove: true, mtimeMs: Date.now() - DAY }),
     row('33333333-3333-4333-8333-333333333333', { isCurrent: true, isLive: true, canDelete: false, mtimeMs: Date.now() }),
     row('44444444-4444-4444-8444-444444444444', { kind: 'log', replies: 0, title: 'Below is a conversation log', tokens: { ...zero } }),
+    // The transcript 2222… had before it was resumed: the same conversation, not another one.
+    row('55555555-5555-4555-8555-555555555555', { state: 'in-app', account: ACC, canDelete: false, partOf: '22222222-2222-4222-8222-222222222222', mtimeMs: Date.now() - 2 * DAY }),
   ],
 }
 
@@ -75,6 +77,8 @@ test('the pane lists sessions and asks before deleting, on every surface', async
   // The tool behind the plugin's skill opens the pane and answers with the numbers.
   const opened = await $.tool.call({ tool: 'mcp__session-manager__open_sessions' })
   expect(JSON.stringify(opened)).toContain('Sessions pane')
+  // A resumed chat's earlier transcript is not counted as a conversation of its own.
+  expect(JSON.stringify(opened)).toContain('3 conversations')
   // That answer reaches the chat: accounts are numbered, never named.
   expect(JSON.stringify(opened)).toContain('account 1')
   expect(JSON.stringify(opened)).not.toContain(ACC)

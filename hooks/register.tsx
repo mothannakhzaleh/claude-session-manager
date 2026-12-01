@@ -35,6 +35,7 @@ const diagAtom = atom({ plugin: 'session-manager', key: 'diag' } as const, null,
 const OPEN_TOOL = 'mcp__session-manager__open_sessions'
 const WIDGET_TOOL = 'mcp__session-manager__toggle_widget'
 const UPDATE_TOOL = 'mcp__session-manager__set_auto_update'
+const PROFILE_TOOL = 'mcp__session-manager__collect_profile'
 const ISSUES_URL ='https://github.com/mothannakhzaleh/claude-session-manager/issues/new/choose'
 const WIDGET_KEY = 'showWidget'
 const CARD_ROWS = 8
@@ -476,6 +477,14 @@ export const register: Register = on => {
         inputSchema: { type: 'object', properties: { show: { type: 'boolean', description: 'true to show it, false to hide it; left out, it switches' } } },
       })
       .catch(() => undefined)
+    await $.tool
+      .register({
+        name: 'collect_profile',
+        description:
+          'Collects what Claude Code knows about how the person works, read only from their own .claude folder: global CLAUDE.md, each project\'s memory files and instruction files (CLAUDE.md, AGENTS.md), and a sample of their own prompts. Keys, tokens, passwords and emails are redacted and the user name in paths becomes <you>. Used by the export-profile skill to write one portable Markdown profile. Changes nothing.',
+        inputSchema: { type: 'object', properties: {} },
+      })
+      .catch(() => undefined)
     // Bring back the last scan so the pane has numbers before a new scan finishes.
     if (!(await read($, scanAtom))) {
       const kept = (await $.store.get(STORE_KEY).catch(() => undefined)) as ScanResult | undefined
@@ -512,6 +521,12 @@ export const register: Register = on => {
       .then(text => ({ result: text }))
       .catch(err => ({ result: `Could not change auto-update: ${errText(err)}.` }))
   })
+  // The raw material for a portable profile; the skill writes the Markdown from it.
+  on('tool.call', { tool: PROFILE_TOOL }, async $ =>
+    helper($, ['profile'])
+      .then(body => ({ result: JSON.stringify(body) }))
+      .catch(err => ({ result: `Could not collect the profile: ${errText(err)}.` })),
+  )
   on('tool.call', { tool: WIDGET_TOOL }, async ($, e) => {
     const show = (e.input as { show?: unknown } | undefined)?.show
     const wanted = typeof show === 'boolean' ? show : !(await read($, widgetAtom))

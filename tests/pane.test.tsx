@@ -70,7 +70,16 @@ test('the pane lists sessions and asks before deleting, on every surface', async
   // The helper's answers (diag report, else peek), as $.process.run would return them.
   const DIAG = { ok: true, report: '### Session Manager diagnostics\n\n- System: testos 1.0 (x64)' }
   const PEEK = { ok: true, firstPrompts: ['Add a login page'], lastReplies: ['Done.'], tools: [['Edit', 2]], files: ['E:/demo/login.tsx'], promptCount: 1, uploads: 0 }
-  on('process.run', (_, e) => ({ value: { exitCode: 0, stderr: '', isStdoutTruncated: false, isStderrTruncated: false, stdout: e.argv[1] === '--version' ? 'v22.11.0\n' : JSON.stringify(e.argv.includes('diag') ? DIAG : PEEK) } }))
+  const PROFILE = { ok: true, projects: [{ name: 'E--demo', memory: [{ name: 'tests-first', text: 'Run the tests first.' }] }], prompts: [], counts: { projects: 1, memoryFiles: 1, prompts: 0 } }
+  on('process.run', (_, e) => ({
+    value: {
+      exitCode: 0,
+      stderr: '',
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+      stdout: e.argv[1] === '--version' ? 'v22.11.0\n' : JSON.stringify(e.argv.includes('diag') ? DIAG : e.argv.includes('profile') ? PROFILE : PEEK),
+    },
+  }))
 
   // ui.open answers as a surface that shows the pane (the tool behind the skill opens it).
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -82,6 +91,9 @@ test('the pane lists sessions and asks before deleting, on every surface', async
   expect(JSON.stringify(opened)).toContain('Sessions pane')
   // A resumed chat's earlier transcript is not counted as a conversation of its own.
   expect(JSON.stringify(opened)).toContain('3 conversations')
+  // The tool behind the export-profile skill answers with the helper's profile material.
+  const profile = await $.tool.call({ tool: 'mcp__session-manager__collect_profile' })
+  expect(JSON.stringify(profile)).toContain('Run the tests first.')
   // That answer reaches the chat: accounts are numbered, never named.
   expect(JSON.stringify(opened)).toContain('account 1')
   expect(JSON.stringify(opened)).not.toContain(ACC)

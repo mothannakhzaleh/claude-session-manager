@@ -60,6 +60,12 @@ const errText = (err: unknown) => String((err as Error)?.message ?? err)
 const bytesOf = (rows: SessionRow[], pick: (s: SessionRow) => number) => rows.reduce((a, s) => a + pick(s), 0)
 // One conversation per chat: the earlier transcripts of a resumed chat are counted with it.
 const isChat = (s: SessionRow) => s.kind === 'chat' && !s.partOf
+// The given rows plus the earlier parts of those chats that can go with them, so deleting a
+// chat never leaves its earlier transcripts behind.
+const withParts = (rows: SessionRow[], all: SessionRow[]): SessionRow[] => {
+  const ids = new Set(rows.map(s => s.id))
+  return [...rows, ...all.filter(s => s.partOf && ids.has(s.partOf) && !ids.has(s.id) && s.canDelete)]
+}
 
 const STATE: Record<SessionRow['state'], { label: string; color: string }> = {
   'in-app': { label: 'In app list', color: 'success' },
@@ -570,7 +576,7 @@ export const register: Register = on => {
       const chatsAll = scan?.sessions.filter(isChat) ?? []
       const logsAll = scan?.sessions.filter(x => x.kind === 'log' && x.canDelete) ?? []
       const app = scan?.accounts.find(a => a.isAppActive)
-      const others = scan?.sessions.filter(x => x.canMove && x.account && app && x.account !== app.accountUuid).length ?? 0
+      const others = scan?.sessions.filter(x => x.canMove && !x.partOf && x.account && app && x.account !== app.accountUuid).length ?? 0
       return (
         <Box flexDirection="column" paddingX={1}>
           <Text bold>Sessions</Text>
@@ -687,7 +693,8 @@ export const register: Register = on => {
     type CardSpec = { title: string; items: SessionRow[]; info: string; all?: Pending; one: (s: SessionRow) => Pending | undefined; size: (s: SessionRow) => number; verb: string }
     const uploadRows = scope.filter(s => s.uploads.count > 0).sort((a, b) => b.uploads.bytes - a.uploads.bytes)
     const appAccount = scan.accounts.find(a => a.isAppActive)
-    const movable = scope.filter(s => s.canMove && s.account && appAccount && s.account !== appAccount.accountUuid).sort((a, b) => b.mtimeMs - a.mtimeMs)
+    // A chat's sidebar entry moves once, with all its transcripts: earlier parts are not listed.
+    const movable = scope.filter(s => s.canMove && !s.partOf && s.account && appAccount && s.account !== appAccount.accountUuid).sort((a, b) => b.mtimeMs - a.mtimeMs)
     const specs: Record<Exclude<Card, ''>, CardSpec> = {
       accounts: {
         title: `Chats in other accounts · ${movable.length}`,
@@ -727,9 +734,15 @@ export const register: Register = on => {
         items: [...oldChats].sort((a, b) => b.bytes.total - a.bytes.total),
         info: `Conversations not used for ${view.olderDays} days and no longer in the app list. Change "Old means" to widen or narrow this.`,
         all: oldChats.length
-          ? { action: 'delete', ids: oldChats.map(s => s.id), label: `Delete ${oldChats.length} conversation(s) older than ${view.olderDays} days and their files`, bytes: bytesOf(oldChats, s => s.bytes.total) }
+          ? (() => {
+              const rows = withParts(oldChats, scan.sessions)
+              return { action: 'delete', ids: rows.map(s => s.id), label: `Delete ${oldChats.length} conversation(s) older than ${view.olderDays} days and their files`, bytes: bytesOf(rows, s => s.bytes.total) }
+            })()
           : undefined,
-        one: s => ({ action: 'delete', ids: [s.id], label: `Delete "${cut(s.title, 40)}" and its files`, bytes: s.bytes.total }),
+        one: s => {
+          const rows = withParts([s], scan.sessions)
+          return { action: 'delete', ids: rows.map(r => r.id), label: `Delete "${cut(s.title, 40)}" and its files`, bytes: bytesOf(rows, r => r.bytes.total) }
+        },
         size: s => s.bytes.total,
         verb: 'Delete',
       },
@@ -1055,7 +1068,7 @@ export const register: Register = on => {
                     <Button key={`view-${s.id}`} dimColor={peek?.id !== s.id} onPress={() => void runPeek($, s)}>
                       View
                     </Button>
-                    {s.canMove && appAccount && s.account !== appAccount.accountUuid && !isWorking && (
+                    {s.canMove && !s.partOf && appAccount && s.account !== appAccount.accountUuid && !isWorking && (
                       <Button
                         key={`move-${s.id}`}
                         dimColor
@@ -1088,7 +1101,10 @@ export const register: Register = on => {
                       <Button
                         key={`del-${s.id}`}
                         dimColor
-                        onPress={() => void ask({ action: 'delete', ids: [s.id], label: `Delete "${cut(s.title, 40)}" and its files`, bytes: s.bytes.total })}
+                        onPress={() => {
+                          const parts = withParts([s], scan.sessions)
+                          void ask({ action: 'delete', ids: parts.map(r => r.id), label: `Delete "${cut(s.title, 40)}" and its files`, bytes: bytesOf(parts, r => r.bytes.total) })
+                        }}
                       >
                         Delete
                       </Button>

@@ -9,6 +9,7 @@
 //   node sessions.mjs forget --ids <account>,...   (an account's app folder, only when no chat is left in it)
 //   node sessions.mjs auto-update on|off   (this marketplace's auto-update, as /plugin → Marketplaces sets it)
 //   node sessions.mjs diag   (a report for bug reports: no emails, ids or user names)
+//   node sessions.mjs profile   (your instructions, memory and own prompts, redacted, for a portable profile)
 //   --users-root <dir>   folder holding user profiles (default: the folder above your home, such as
 //                        C:\Users, /Users or /home; tests use a fixture)
 //   --cache <file>       scan cache (default <home>/.claude/cache/session-manager-scan.json)
@@ -1276,6 +1277,151 @@ async function diag() {
   out({ ok: true, report: lines.join('\n') })
 }
 
+// ---------- profile: what Claude knows about how you work, for one portable Markdown file ----------
+
+// Hidden before anything leaves the helper: keys and tokens, private keys, "password: …"
+// values and emails. The person's user name in paths becomes <you>, so the file reads the
+// same on another computer.
+const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /\bAIza[0-9A-Za-z_-]{30,}/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // JWTs
+]
+function redact(text, userName) {
+  let t = String(text)
+  for (const re of SECRET_PATTERNS) t = t.replace(re, '[secret]')
+  t = t.replace(/\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)(\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi, '$1$2[secret]')
+  t = t.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]')
+  if (userName && userName.length > 1) {
+    const esc = userName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    t = t.replace(new RegExp(`([\\\\/](?:Users|home)[\\\\/])${esc}(?=[\\\\/]|\\b)`, 'gi'), '$1<you>')
+  }
+  return t
+}
+
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s)
+
+async function readText(file, max) {
+  try {
+    const st = await fsp.stat(file)
+    if (!st.isFile() || st.size > 1_000_000) return undefined
+    return clip((await fsp.readFile(file, 'utf8')).trim(), max)
+  } catch {
+    return undefined
+  }
+}
+
+// What the person typed, not what was pasted, attached or added by the app: pasted blocks,
+// command and system tags are dropped, and only messages with words left are kept.
+function ownWords(content) {
+  const t = textOf(content)
+    .replace(/<pasted_content[\s\S]*?<\/pasted_content[^>]*>/g, ' ')
+    .replace(/<([a-z][\w-]*)[^>]*>[\s\S]*?<\/\1>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  // A brief one session wrote to start another is not the person's own words.
+  if (/^Background \(from the session/i.test(t)) return ''
+  return /[A-Za-zÀ-￿]{2,}/.test(t) && !t.startsWith('<') ? t : ''
+}
+
+// Reads the person's own claude folder only. Prints instructions, memory and a sample of the
+// person's own prompts, all redacted; the skill turns them into one Markdown profile.
+async function profile() {
+  const profs = await profiles()
+  const prof = profs.find(p => selfProfile && fold(p.home) === fold(selfProfile)) ?? profs[0]
+  if (!prof) fail(`no readable .claude folder under ${usersRoot}`)
+  const user = prof.user
+  const PER_PROJECT = Number(opt('prompts-per-project') ?? 25)
+  const MAX_PROMPTS = Number(opt('max-prompts') ?? 200)
+  const running = await runningSessions(prof.claude)
+
+  const globalInstructions = await readText(path.join(prof.claude, 'CLAUDE.md'), 20_000)
+  const projects = []
+  const prompts = []
+  const seen = new Set()
+  const projectsDir = path.join(prof.claude, 'projects')
+  for (const project of await dirs(projectsDir)) {
+    const pdir = path.join(projectsDir, project)
+    const memory = []
+    for (const name of (await files(path.join(pdir, 'memory'))).filter(n => n.endsWith('.md') && n !== 'MEMORY.md').sort()) {
+      const text = await readText(path.join(pdir, 'memory', name), 4000)
+      if (text) memory.push({ name: name.slice(0, -3), text: redact(text, user) })
+    }
+    // Newest transcripts first; one Claude is still writing (or this session) is never opened.
+    const transcripts = []
+    for (const name of await files(pdir)) {
+      const id = name.slice(0, -6)
+      if (!name.endsWith('.jsonl') || !UUID.test(id) || exclude.has(id) || running.has(id)) continue
+      const st = await fsp.stat(path.join(pdir, name)).catch(() => undefined)
+      if (st && Date.now() - st.mtimeMs >= LIVE_MS) transcripts.push({ file: path.join(pdir, name), mtimeMs: st.mtimeMs })
+    }
+    transcripts.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    let cwd
+    let taken = 0
+    let chats = 0
+    for (const t of transcripts) {
+      chats++
+      const rl = readline.createInterface({ input: fs.createReadStream(t.file), crlfDelay: Infinity })
+      const mine = []
+      for await (const line of rl) {
+        if (!line.includes('"user"')) continue
+        let o
+        try {
+          o = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (!cwd && typeof o.cwd === 'string') cwd = o.cwd
+        if (o.type !== 'user' || o.isMeta || o.isSidechain || o.message?.role !== 'user') continue
+        const words = ownWords(o.message.content)
+        if (words) mine.push(words)
+      }
+      for (const w of mine) {
+        if (taken >= PER_PROJECT) break
+        const key = w.toLowerCase()
+        if (seen.has(key)) continue // forks and resumes repeat the same prompts
+        seen.add(key)
+        prompts.push({ project, mtimeMs: t.mtimeMs, text: redact(clip(w, 400), user) })
+        taken++
+      }
+    }
+    // The project's own instruction files, the ones Claude and other agents read there.
+    let instructions
+    if (cwd) {
+      const parts = []
+      for (const name of ['CLAUDE.md', path.join('.claude', 'CLAUDE.md'), 'AGENTS.md', 'agent.md']) {
+        const text = await readText(path.join(cwd, name), 8000)
+        if (text && !parts.some(p => p.text === text)) parts.push({ name: name.replace(/\\/g, '/'), text })
+      }
+      if (parts.length) instructions = parts.map(p => `## ${p.name}\n${p.text}`).join('\n\n')
+    }
+    if (!memory.length && !instructions && !taken) continue
+    projects.push({
+      name: project,
+      path: cwd ? redact(cwd, user) : undefined,
+      chats,
+      memory,
+      ...(instructions ? { instructions: redact(instructions, user) } : {}),
+    })
+  }
+  prompts.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const kept = prompts.slice(0, MAX_PROMPTS).map(({ project, text }) => ({ project, text }))
+  out({
+    ok: true,
+    note: 'Redacted: keys, tokens, passwords, emails; the user name in paths is <you>. Prompts are the person\'s own words, newest first.',
+    platform: PLATFORM,
+    globalInstructions: globalInstructions ? redact(globalInstructions, user) : undefined,
+    projects,
+    prompts: kept,
+    counts: { projects: projects.length, memoryFiles: projects.reduce((n, p) => n + p.memory.length, 0), prompts: kept.length },
+  })
+}
+
 // `--ids -` reads the comma- or line-separated ids from standard input (a long list overflows a command line).
 async function readIds() {
   const v = opt('ids') ?? ''
@@ -1299,7 +1445,8 @@ try {
     await autoUpdate(args[1] === 'on')
   }
   else if (cmd === 'diag') await diag()
-  else fail('usage: sessions.mjs scan|strip|delete|move|restore|forget|auto-update|peek|diag [--ids a,b] [--to account] [--exclude id] [--permanent]')
+  else if (cmd === 'profile') await profile()
+  else fail('usage: sessions.mjs scan|strip|delete|move|restore|forget|auto-update|peek|diag|profile [--ids a,b] [--to account] [--exclude id] [--permanent]')
 } catch (err) {
   fail(String(err?.stack ?? err))
 }

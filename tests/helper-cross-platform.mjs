@@ -294,3 +294,50 @@ test('auto-update refuses when the marketplace is not added', () => {
   assert.equal(r.ok, false)
   assert.match(r.error, /not added/)
 })
+
+test('profile collects instructions, memory and own prompts, with secrets hidden', () => {
+  // A project of its own, so the other tests' sessions stay as they are.
+  const pdir = path.join(claude, 'projects', '-profile-work')
+  const work = path.join(tmp, 'profwork')
+  fs.mkdirSync(path.join(pdir, 'memory'), { recursive: true })
+  fs.mkdirSync(work, { recursive: true })
+  fs.writeFileSync(path.join(claude, 'CLAUDE.md'), 'Reply briefly. My token: ghp_abcdefghijklmnopqrstuvwxyz0123')
+  fs.writeFileSync(path.join(pdir, 'memory', 'MEMORY.md'), '- [index](feedback.md)')
+  fs.writeFileSync(path.join(pdir, 'memory', 'feedback.md'), '---\nname: tests-first\n---\nRun the tests before every commit.')
+  fs.writeFileSync(path.join(work, 'CLAUDE.md'), 'Use pnpm here.')
+  fs.writeFileSync(path.join(work, 'AGENTS.md'), 'Agents: never push to main.')
+  const id = 'aaaaaaaa-0000-4000-8000-0000000000f1'
+  const user = (content, extra = {}) => JSON.stringify({ type: 'user', sessionId: id, cwd: work, message: { role: 'user', content }, ...extra })
+  const rows = [
+    user('Always use pnpm, never npm'),
+    user('my key is sk-abcdefghijklmnopqrstuvwx and password: hunter2, mail me at bob@example.com'),
+    user('<pasted_content id="p1">SECRET PASTE</pasted_content id="p1"> please fix this'),
+    user('open C:\\Users\\tester\\notes.txt'),
+    user('Always use pnpm, never npm'), // a resume repeats it
+    user('<command-name>/sessions</command-name>'),
+    user('meta text', { isMeta: true }),
+    user([{ type: 'tool_result', tool_use_id: 't1', content: 'tool output' }]),
+  ]
+  const file = path.join(pdir, `${id}.jsonl`)
+  fs.writeFileSync(file, rows.join('\n') + '\n')
+  const old = new Date(Date.now() - DAY)
+  fs.utimesSync(file, old, old)
+
+  const r = run('profile')
+  assert.equal(r.ok, true, r.error)
+  assert.match(r.globalInstructions, /Reply briefly/)
+  assert.doesNotMatch(r.globalInstructions, /ghp_/)
+  const p = r.projects.find(x => x.name === '-profile-work')
+  assert.ok(p, 'the project is listed')
+  assert.deepEqual(p.memory.map(m => m.name), ['feedback']) // the MEMORY.md index is left out
+  assert.match(p.instructions, /Use pnpm here/)
+  assert.match(p.instructions, /never push to main/)
+  const texts = r.prompts.filter(x => x.project === '-profile-work').map(x => x.text)
+  assert.equal(texts.filter(t => t === 'Always use pnpm, never npm').length, 1)
+  const all = JSON.stringify(r)
+  assert.doesNotMatch(all, /sk-abcdefghijkl|hunter2|bob@example\.com|SECRET PASTE|meta text|tool output/)
+  assert.ok(texts.some(t => t.includes('[secret]') && t.includes('[email]')))
+  assert.ok(texts.some(t => t === 'please fix this'))
+  assert.ok(texts.some(t => t.includes('Users\\<you>\\notes.txt')))
+  assert.ok(!texts.some(t => t.startsWith('/sessions')))
+})

@@ -410,6 +410,8 @@ async function scan() {
           canMove: !isLive && (state === 'in-app' || state === 'archived'),
           // Deleted in the app with the conversation still here: its sidebar entry can be rebuilt.
           canRestore: !isLive && state === 'deleted-in-app' && Boolean(info.cwd),
+          _entry: linked?.localFile,
+          _viaPrior: Boolean(linked?.viaPrior),
           first: info.first,
           last: info.last ?? new Date(st.mtimeMs).toISOString(),
           mtimeMs: st.mtimeMs,
@@ -450,6 +452,21 @@ async function scan() {
     }
   }
   for (const s of sessions) delete s._msgs
+
+  // A resumed chat keeps its earlier transcripts, and the app's entry lists them all: one
+  // conversation, not several. The entry's current transcript leads (the newest one left
+  // when it is gone); the others are marked as its earlier parts.
+  const byEntry = new Map()
+  for (const s of sessions) if (s._entry) byEntry.set(s._entry, [...(byEntry.get(s._entry) ?? []), s])
+  for (const group of byEntry.values()) {
+    if (group.length < 2) continue
+    const lead = group.find(s => !s._viaPrior) ?? group.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a))
+    for (const s of group) if (s !== lead) s.partOf = lead.id
+  }
+  for (const s of sessions) {
+    delete s._entry
+    delete s._viaPrior
+  }
 
   try {
     await fsp.mkdir(path.dirname(cacheFile), { recursive: true })

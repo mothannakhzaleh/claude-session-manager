@@ -110,7 +110,7 @@ async function profiles() {
 // Sessions a running Claude Code process holds: .claude\sessions\<pid>.json names them.
 // Only `pid` and `sessionId` are read; a file whose process has ended is ignored.
 async function runningSessions(claude) {
-  const ids = new Set()
+  const alive = []
   const dir = path.join(claude, 'sessions')
   for (const name of await files(dir)) {
     if (!/^\d+\.json$/.test(name)) continue
@@ -119,13 +119,41 @@ async function runningSessions(claude) {
       if (!UUID.test(sessionId ?? '') || !Number.isInteger(pid)) continue
       try {
         process.kill(pid, 0)
-        ids.add(sessionId)
+        alive.push({ pid, sessionId })
       } catch (err) {
-        if (err?.code === 'EPERM') ids.add(sessionId) // alive, owned by someone else
+        if (err?.code === 'EPERM') alive.push({ pid, sessionId }) // alive, owned by someone else
       }
     } catch {}
   }
+  // A Claude process that ended leaves its file behind, and the system may since have given its
+  // number to another program: only a number that a Claude (or Node/Bun) program holds counts.
+  const names = alive.length ? processNames() : undefined
+  const ids = new Set()
+  for (const { pid, sessionId } of alive) {
+    if (!names || CLAUDE_PROCESS.test(names.get(pid) ?? '')) ids.add(sessionId)
+  }
   return ids
+}
+
+const CLAUDE_PROCESS = /claude|node|bun/i
+
+// Every running process's program name by its number, from one system listing. Answers
+// undefined when the listing cannot be read, so callers keep counting every live number.
+function processNames() {
+  const r =
+    PLATFORM === 'win32'
+      ? spawnSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+      : spawnSync('ps', ['-A', '-o', 'pid=,comm='], { encoding: 'utf8', timeout: 10_000 })
+  if (r.status !== 0 || !r.stdout) return undefined
+  const names = new Map()
+  for (const line of r.stdout.split(/\r?\n/)) {
+    // tasklist: "Image Name","PID",...   ps: "  PID /path/to/program"
+    const m = PLATFORM === 'win32' ? /^"([^"]*)","(\d+)"/.exec(line) : /^\s*(\d+)\s+(.+)$/.exec(line)
+    if (!m) continue
+    const [pid, name] = PLATFORM === 'win32' ? [m[2], m[1]] : [m[1], m[2]]
+    names.set(Number(pid), path.basename(name.trim()))
+  }
+  return names.size ? names : undefined
 }
 
 // The desktop app's data folders under a home, each of which may hold claude-code-sessions:
@@ -328,6 +356,7 @@ async function scan() {
     const { index, accounts: accs } = await desktopIndex(prof.home)
     const running = await runningSessions(prof.claude)
     const newest = Math.max(0, ...[...accs.values()].map(a => a.lastWriteMs))
+    const activeAccount = newest > 0 ? [...accs.values()].find(a => a.lastWriteMs === newest)?.accountUuid : undefined
     for (const a of accs.values()) {
       accounts.push({
         user: prof.user,
@@ -359,7 +388,13 @@ async function scan() {
         // A transcript Claude is still writing is never opened: on some systems a read of it
         // blocks until that process lets go, and a blocked read cannot be cancelled. Its numbers
         // come from the last scan that read it, and are read again once it is closed.
-        const isLive = exclude.has(id) || running.has(id) || Date.now() - st.mtimeMs < LIVE_MS
+        const linked = index.get(id)
+        const isRecent = Date.now() - st.mtimeMs < LIVE_MS
+        // The app writes to an account's chats as it switches away from that account. A chat
+        // listed only by an account the app no longer uses, with no Claude process holding it,
+        // cannot be open, so a recent write there does not make it live.
+        const inOtherAccount = Boolean(linked?.localFile) && Boolean(activeAccount) && linked.account !== activeAccount
+        const isLive = exclude.has(id) || running.has(id) || (isRecent && !inOtherAccount)
         let cacheKey = key
         let info = cache[key]
         let isUnread = false
@@ -384,7 +419,6 @@ async function scan() {
           parsed++
         }
         if (!isUnread) nextCache[cacheKey] = info
-        const linked = index.get(id)
         const sideBytes = await sizeOf(side)
         const fileHistory = await sizeOf(path.join(prof.claude, 'file-history', id))
         const sessionEnv = await sizeOf(path.join(prof.claude, 'session-env', id))
@@ -410,7 +444,8 @@ async function scan() {
           isCurrent: exclude.has(id),
           // Sessions the app still lists are deleted there first, so its sidebar never points at nothing.
           canDelete: !isLive && state !== 'in-app',
-          canStrip: !isLive && info.uploads.count > 0,
+          // Clearing uploads rewrites the transcript, so it also waits out a recent write.
+          canStrip: !isLive && !isRecent && info.uploads.count > 0,
           // Has a sidebar entry in the app that can move to another account.
           canMove: !isLive && (state === 'in-app' || state === 'archived'),
           // Deleted in the app with the conversation still here: its sidebar entry can be rebuilt.
@@ -530,12 +565,13 @@ async function targetsOf(id) {
   return { id, isMissing: true }
 }
 
-function refusal(t) {
+// recentIsFine: the caller knows a recent write cannot mean the chat is open (see move).
+function refusal(t, recentIsFine = false) {
   if (!t) return 'outside the session folders (skills, plugins, memory and settings are protected)'
   if (t.isMissing) return 'already gone'
   if (exclude.has(t.id)) return 'this is the session you are using now'
   if (t.isRunning) return 'open in a running Claude process'
-  if (Date.now() - t.st.mtimeMs < LIVE_MS) return 'written in the last 15 minutes (may be open)'
+  if (!recentIsFine && Date.now() - t.st.mtimeMs < LIVE_MS) return 'written in the last 15 minutes (may be open)'
   return undefined
 }
 
@@ -832,7 +868,11 @@ async function move(ids) {
     if (results.length) progress(results.length, ids.length, 0)
     const e = index.get(id)
     const t = await targetsOf(id)
-    let why = !e?.localFile ? 'has no entry in the app sidebar' : e.account === target.accountUuid ? 'already in this account' : refusal(t)
+    // A move rewrites only the sidebar entry, never the transcript. A chat listed by an account
+    // the app no longer uses cannot be open there, so a recent write (the app touches an
+    // account's chats as it switches away) does not hold it back; a running process still does.
+    const fromOldAccount = e?.account !== undefined && e.account !== newest?.accountUuid
+    let why = !e?.localFile ? 'has no entry in the app sidebar' : e.account === target.accountUuid ? 'already in this account' : refusal(t, fromOldAccount)
     const dest = e?.localFile ? path.join(target.folder, path.basename(e.localFile)) : ''
     if (!why && (!appShape(roots, e.localFile, true) || !appShape(roots, dest, true))) why = 'unexpected app folder layout'
     if (!why && (await exists(dest))) why = 'an entry with this id is already in the target account'

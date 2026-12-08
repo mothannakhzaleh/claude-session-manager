@@ -4,7 +4,7 @@
 //   node --test tests/helper-cross-platform.mjs
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -27,8 +27,10 @@ const S_NEWFMT = 'aaaaaaaa-0000-4000-8000-000000000006' // listed by a newer ent
 const S_RESUMED = 'aaaaaaaa-0000-4000-8000-000000000007' // a resumed chat's current transcript
 const S_EARLIER = 'aaaaaaaa-0000-4000-8000-000000000008' // the same chat's transcript from before it was resumed
 const S_JOB = 'aaaaaaaa-0000-4000-8000-000000000009' // an app background run that just ended
+const S_REUSED = 'aaaaaaaa-0000-4000-8000-00000000000b' // its process ended and another program got its number
+const S_SWITCHED = 'aaaaaaaa-0000-4000-8000-00000000000c' // the old account's chat, touched as the app switched away
 
-let tmp, usersRoot, home, claude, project, xdg
+let tmp, usersRoot, home, claude, project, xdg, other
 
 // Where the desktop app keeps its index on this system (the helper's appRoots()).
 function appRoot(h) {
@@ -93,9 +95,14 @@ before(() => {
   writeSession(S_RESUMED)
   writeSession(S_EARLIER, {}, 4 * DAY)
   writeSession(S_JOB, {}, 0)
+  writeSession(S_REUSED)
+  writeSession(S_SWITCHED, {}, 0)
   // S_LIVE is held by a running Claude process (this test run stands in for it).
   fs.mkdirSync(path.join(claude, 'sessions'), { recursive: true })
   fs.writeFileSync(path.join(claude, 'sessions', `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: S_LIVE }))
+  // S_REUSED's process number now belongs to a program that is not Claude.
+  other = process.platform === 'win32' ? spawn('ping', ['-n', '120', '127.0.0.1'], { stdio: 'ignore', windowsHide: true }) : spawn('sleep', ['120'], { stdio: 'ignore' })
+  fs.writeFileSync(path.join(claude, 'sessions', `${other.pid}.json`), JSON.stringify({ pid: other.pid, sessionId: S_REUSED }))
 
   // The app index: the old account lists S_APP and marks S_DELETED deleted; the new account
   // was written last, so it is the one the app uses now.
@@ -106,6 +113,7 @@ before(() => {
   fs.mkdirSync(newFolder, { recursive: true })
   fs.writeFileSync(path.join(oldFolder, `local_${S_APP}.json`), JSON.stringify({ sessionId: `local_${S_APP}`, cliSessionId: S_APP, cwd: path.join(tmp, 'work'), title: 'App chat', isArchived: true }))
   fs.writeFileSync(path.join(oldFolder, `deleted_${S_DELETED}`), String(Date.now()))
+  fs.writeFileSync(path.join(oldFolder, `local_${S_SWITCHED}.json`), JSON.stringify({ sessionId: `local_${S_SWITCHED}`, cliSessionId: S_SWITCHED, cwd: path.join(tmp, 'work'), title: 'Switched away', isArchived: false }))
   const old = new Date(Date.now() - 3 * DAY)
   for (const f of fs.readdirSync(oldFolder)) fs.utimesSync(path.join(oldFolder, f), old, old)
   // Newer app versions drop cliSessionId once the chat's process ends and keep the transcript here.
@@ -115,6 +123,7 @@ before(() => {
 })
 
 after(() => {
+  other?.kill()
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
@@ -124,7 +133,7 @@ test('scan lists every session with its state, tokens and uploads', () => {
   assert.equal(r.platform, process.platform)
   assert.equal(r.trash, process.platform === 'win32' ? 'Recycle Bin' : 'Trash')
   const by = Object.fromEntries(r.sessions.map(s => [s.id, s]))
-  assert.equal(r.sessions.length, 9)
+  assert.equal(r.sessions.length, 11)
   // A resumed chat is one conversation: its earlier transcript points at the current one.
   assert.equal(by[S_EARLIER].partOf, S_RESUMED)
   assert.equal(by[S_RESUMED].partOf, undefined)
@@ -148,8 +157,14 @@ test('scan lists every session with its state, tokens and uploads', () => {
   assert.equal(by[S_JOB].isLive, true)
   assert.equal(by[S_JOB].kind, 'log')
   assert.equal(by[S_JOB].canDelete, false)
-  assert.equal(r.total.input, 700)
-  assert.equal(r.total.output, 140)
+  // A process number another program has taken does not hold the chat open.
+  assert.equal(by[S_REUSED].isLive, false)
+  // Written just now, but only the old account lists it and no process holds it: it can be brought here.
+  assert.equal(by[S_SWITCHED].isLive, false)
+  assert.equal(by[S_SWITCHED].canMove, true)
+  assert.equal(by[S_SWITCHED].account, ACCOUNT_OLD)
+  assert.equal(r.total.input, 900)
+  assert.equal(r.total.output, 180)
   const active = r.accounts.find(a => a.isAppActive)
   assert.equal(active?.accountUuid, ACCOUNT_NEW)
 })
@@ -233,9 +248,9 @@ test('restore gives a chat deleted in the app a sidebar entry again', () => {
 })
 
 test('move brings a chat from another account into the active one', () => {
-  const r = run('move', '--ids', S_APP)
+  const r = run('move', '--ids', [S_APP, S_SWITCHED].join(','))
   assert.equal(r.ok, true, r.error)
-  assert.equal(r.results[0].ok, true, r.results[0].reason)
+  for (const x of r.results) assert.equal(x.ok, true, x.reason)
   const sessions = path.join(appRoot(home), 'claude-code-sessions')
   const moved = JSON.parse(fs.readFileSync(path.join(sessions, ACCOUNT_NEW, ORG, `local_${S_APP}.json`), 'utf8'))
   assert.equal(moved.isArchived, false)
